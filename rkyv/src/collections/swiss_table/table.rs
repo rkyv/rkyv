@@ -724,11 +724,16 @@ mod verify {
                     });
                 }
 
-                // Verify that wrapped bytes are set correctly
-                for i in cap..usize::min(2 * cap, control_count - cap) {
+                // Verify that wrapped and trailing sentinel control bytes are
+                // set correctly
+                for i in cap..control_count {
                     let byte = unsafe { *Self::control_raw(this, i) };
-                    let wrapped = unsafe { *Self::control_raw(this, i % cap) };
-                    if wrapped != byte {
+                    let expected = if i - cap < cap {
+                        unsafe { *Self::control_raw(this, i - cap) }
+                    } else {
+                        0xff
+                    };
+                    if expected != byte {
                         fail!(UnwrappedControlByte { index: i });
                     }
                 }
@@ -736,5 +741,206 @@ mod verify {
                 Ok(())
             })
         }
+    }
+}
+
+#[cfg(all(test, feature = "bytecheck", feature = "alloc"))]
+mod tests {
+    use core::{hash::Hash, mem::size_of};
+
+    use bytecheck::CheckBytes;
+    use rancor::{Fallible, Source};
+
+    use super::{h2, ArchivedHashTable, HashTableResolver};
+    use crate::{
+        access,
+        alloc::{format, string::String, vec, vec::Vec},
+        api::{high::HighValidator, test::to_bytes},
+        hash::{hash_value, FxHasher64},
+        primitive::ArchivedU32,
+        ser::{Allocator, Writer},
+        string::ArchivedString,
+        Archive, Place, Serialize,
+    };
+
+    struct TestTable<T>(Vec<T>);
+
+    impl<T: Archive> Archive for TestTable<T> {
+        type Archived = ArchivedHashTable<T::Archived>;
+        type Resolver = HashTableResolver;
+
+        fn resolve(
+            &self,
+            resolver: Self::Resolver,
+            out: Place<Self::Archived>,
+        ) {
+            ArchivedHashTable::resolve_from_len(
+                self.0.len(),
+                (7, 8),
+                resolver,
+                out,
+            );
+        }
+    }
+
+    impl<T, S> Serialize<S> for TestTable<T>
+    where
+        T: Serialize<S> + Hash,
+        S: Fallible + Writer + Allocator + ?Sized,
+        S::Error: Source,
+    {
+        fn serialize(
+            &self,
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            ArchivedHashTable::<T::Archived>::serialize_from_iter::<_, T, _, _>(
+                self.0.iter(),
+                self.0.iter().map(hash_value::<T, FxHasher64>),
+                (7, 8),
+                serializer,
+            )
+        }
+    }
+
+    fn table_control_info<T>(bytes: &[u8]) -> (usize, usize, usize)
+    where
+        T: for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
+    {
+        let archived =
+            access::<ArchivedHashTable<T>, rancor::Error>(bytes).unwrap();
+        let cap = archived.capacity();
+        let probe_cap = ArchivedHashTable::<T>::probe_cap(cap);
+        let control_count = ArchivedHashTable::<T>::control_count(probe_cap);
+        // SAFETY: `archived` was just validated against `bytes` and is
+        // non-empty, so `archived.ptr` points into `bytes`.
+        let ctrl_offset = unsafe {
+            archived
+                .ptr
+                .as_ptr()
+                .cast::<u8>()
+                .offset_from(bytes.as_ptr()) as usize
+        };
+        (cap, control_count, ctrl_offset)
+    }
+
+    #[test]
+    fn verify_valid_tables_across_capacities() {
+        for len in 0u32..=40 {
+            let table = TestTable((0..len).collect());
+            to_bytes(&table, |bytes| {
+                let archived = access::<
+                    ArchivedHashTable<ArchivedU32>,
+                    rancor::Error,
+                >(bytes)
+                .unwrap();
+                assert_eq!(archived.len(), len as usize);
+                for value in 0..len {
+                    let hash = hash_value::<u32, FxHasher64>(&value);
+                    let found =
+                        archived.get_with(hash, |v| v.to_native() == value);
+                    assert_eq!(found.map(|v| v.to_native()), Some(value));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn verify_rejects_corrupted_wrapped_and_sentinel_control_bytes() {
+        // Lengths 1, 14, 15, and 28 exercise capacities 2, 16, 17, and 32:
+        // - cap = 2  (control_count = 31): wrapped 2..4, sentinel 4..31
+        // - cap = 16 (control_count = 31): wrapped 16..31
+        // - cap = 17 (control_count = 47): wrapped 17..34, sentinel 34..47
+        // - cap = 32 (control_count = 47): wrapped 32..47
+        for (len, expected_cap) in [(1u32, 2), (14, 16), (15, 17), (28, 32)] {
+            let table = TestTable((0..len).collect());
+            to_bytes(&table, |bytes| {
+                let (cap, control_count, ctrl_offset) =
+                    table_control_info::<ArchivedU32>(bytes);
+                assert_eq!(cap, expected_cap);
+
+                for i in cap..control_count {
+                    let orig = bytes[ctrl_offset + i];
+                    for mask in [0xffu8, 0x01u8] {
+                        bytes[ctrl_offset + i] = orig ^ mask;
+                        assert!(
+                            access::<
+                                ArchivedHashTable<ArchivedU32>,
+                                rancor::Error,
+                            >(bytes)
+                            .is_err(),
+                            "cap={cap}, control_count={control_count}, \
+                             corrupted control byte at index {i} with mask \
+                             {mask:#x} was accepted",
+                        );
+                    }
+                    bytes[ctrl_offset + i] = orig;
+                }
+
+                assert!(
+                    access::<ArchivedHashTable<ArchivedU32>, rancor::Error>(
+                        bytes
+                    )
+                    .is_ok()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn verify_rejects_forged_sentinel_control_bytes_for_empty_bucket() {
+        let small = TestTable(vec![String::from("x")]);
+        to_bytes(&small, |bytes| {
+            let (cap, control_count, ctrl_offset) =
+                table_control_info::<ArchivedString>(bytes);
+            assert_eq!(cap, 2);
+
+            let empty = (0..cap)
+                .find(|&idx| bytes[ctrl_offset + idx] == 0xff)
+                .unwrap();
+            let bucket_offset =
+                ctrl_offset - (empty + 1) * size_of::<ArchivedString>();
+            bytes[bucket_offset..bucket_offset + size_of::<ArchivedString>()]
+                .fill(0xff);
+
+            let forged_h2 = h2(hash_value::<str, FxHasher64>("y"));
+            bytes[ctrl_offset + 2 * cap..ctrl_offset + control_count]
+                .fill(forged_h2);
+
+            assert!(
+                access::<ArchivedHashTable<ArchivedString>, rancor::Error>(
+                    bytes
+                )
+                .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn verify_rejects_forged_wrapped_control_byte_in_large_table() {
+        let entries: Vec<String> = (0..14).map(|i| format!("k{i}")).collect();
+        let large = TestTable(entries);
+        to_bytes(&large, |bytes| {
+            let (cap, control_count, ctrl_offset) =
+                table_control_info::<ArchivedString>(bytes);
+            assert_eq!(cap, 16);
+
+            let empty = (0..control_count - cap)
+                .find(|&idx| bytes[ctrl_offset + idx] == 0xff)
+                .unwrap();
+            let bucket_offset =
+                ctrl_offset - (empty + 1) * size_of::<ArchivedString>();
+            bytes[bucket_offset..bucket_offset + size_of::<ArchivedString>()]
+                .fill(0xff);
+
+            let forged_h2 = h2(hash_value::<str, FxHasher64>("missing"));
+            bytes[ctrl_offset + cap + empty] = forged_h2;
+
+            assert!(
+                access::<ArchivedHashTable<ArchivedString>, rancor::Error>(
+                    bytes
+                )
+                .is_err()
+            );
+        });
     }
 }
