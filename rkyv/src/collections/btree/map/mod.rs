@@ -784,8 +784,8 @@ where
 #[cfg(feature = "alloc")]
 impl<K, V, const E: usize> Eq for ArchivedBTreeMap<K, V, E>
 where
-    K: PartialEq,
-    V: PartialEq,
+    K: Eq,
+    V: Eq,
 {
 }
 
