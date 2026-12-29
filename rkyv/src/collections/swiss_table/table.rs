@@ -67,6 +67,27 @@ fn h2(hash: u64) -> u8 {
     (hash >> 57) as u8
 }
 
+#[inline]
+fn wrap_index(raw: usize, capacity: usize) -> usize {
+    // `probe_seq.pos < probe_cap` (`capacity.next_multiple_of(16)`) and
+    // `bit < 16`, so `raw <= probe_cap + 14`. Whenever `capacity == 16` or
+    // `capacity >= 24`, `raw < 2 * capacity` holds unconditionally; for smaller
+    // valid tables, trailing sentinel control bytes past `2 * capacity` are
+    // EMPTY (`0xff`), so matched slots also satisfy `raw < 2 * capacity`.
+    //
+    // Use a branchless single subtraction for the common `raw < 2 * capacity`
+    // case and retain `% capacity` only as an exact fallback.
+    let reduced = match raw.checked_sub(capacity) {
+        Some(wrapped) => wrapped,
+        None => raw,
+    };
+    if reduced < capacity {
+        reduced
+    } else {
+        reduced % capacity
+    }
+}
+
 struct ProbeSeq {
     pos: usize,
     stride: usize,
@@ -129,6 +150,7 @@ impl<T> ArchivedHashTable<T> {
     /// # Safety
     ///
     /// `this` must point to a valid `ArchivedHashTable`
+    #[inline]
     unsafe fn get_entry_raw<C>(
         this: *mut Self,
         hash: u64,
@@ -161,7 +183,7 @@ impl<T> ArchivedHashTable<T> {
                     unsafe { Group::read(Self::control_raw(this, pos)) };
 
                 for bit in group.match_byte(h2_hash) {
-                    let index = (pos + bit) % capacity;
+                    let index = wrap_index(pos + bit, capacity);
                     let bucket_ptr = unsafe { Self::bucket_raw(this, index) };
                     let bucket = unsafe { bucket_ptr.as_ref() };
 
@@ -189,6 +211,7 @@ impl<T> ArchivedHashTable<T> {
     }
 
     /// Returns the key-value pair corresponding to the supplied key.
+    #[inline]
     pub fn get_with<C>(&self, hash: u64, cmp: C) -> Option<&T>
     where
         C: Fn(&T) -> bool,
@@ -199,6 +222,7 @@ impl<T> ArchivedHashTable<T> {
     }
 
     /// Returns the mutable key-value pair corresponding to the supplied key.
+    #[inline]
     pub fn get_seal_with<C>(
         this: Seal<'_, Self>,
         hash: u64,
@@ -406,7 +430,8 @@ impl<T> ArchivedHashTable<T> {
                                     if let Some(bit) =
                                         group.match_empty().lowest_set_bit()
                                     {
-                                        let index = (pos + bit) % capacity;
+                                        let index =
+                                            wrap_index(pos + bit, capacity);
 
                                         // Update control byte
                                         control_bytes[index] = h2_hash;
@@ -735,6 +760,155 @@ mod verify {
 
                 Ok(())
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_index;
+
+    #[test]
+    fn wrap_index_matches_rem() {
+        for capacity in 1..=64usize {
+            for raw in 0..=200usize {
+                assert_eq!(
+                    wrap_index(raw, capacity),
+                    raw % capacity,
+                    "raw={raw}, capacity={capacity}",
+                );
+            }
+            for raw in [
+                usize::MAX,
+                usize::MAX - 1,
+                usize::MAX - capacity,
+                usize::MAX / 2,
+            ] {
+                assert_eq!(
+                    wrap_index(raw, capacity),
+                    raw % capacity,
+                    "raw={raw}, capacity={capacity}",
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn table_wrap_and_multi_probe() {
+        use rancor::{Fallible, Source};
+
+        use super::{ArchivedHashTable, HashTableResolver};
+        use crate::{
+            alloc::vec::Vec,
+            api::test::to_archived,
+            hash::{hash_value, FxHasher64},
+            ser::{Allocator, Writer},
+            Archive, Archived, Place, Serialize,
+        };
+
+        type Pair = (u64, u64);
+        type ArchivedPair = Archived<Pair>;
+
+        struct CustomTable {
+            items: Vec<Pair>,
+            load_factor: (usize, usize),
+            forced_hash: Option<u64>,
+        }
+
+        impl Archive for CustomTable {
+            type Archived = ArchivedHashTable<ArchivedPair>;
+            type Resolver = HashTableResolver;
+
+            fn resolve(
+                &self,
+                resolver: Self::Resolver,
+                out: Place<Self::Archived>,
+            ) {
+                ArchivedHashTable::resolve_from_len(
+                    self.items.len(),
+                    self.load_factor,
+                    resolver,
+                    out,
+                );
+            }
+        }
+
+        impl<S> Serialize<S> for CustomTable
+        where
+            S: Fallible + Writer + Allocator + ?Sized,
+            S::Error: Source,
+        {
+            fn serialize(
+                &self,
+                serializer: &mut S,
+            ) -> Result<Self::Resolver, S::Error> {
+                let hashes: Vec<u64> = self
+                    .items
+                    .iter()
+                    .map(|(k, _)| {
+                        self.forced_hash
+                            .unwrap_or_else(|| hash_value::<u64, FxHasher64>(k))
+                    })
+                    .collect();
+                ArchivedHashTable::<ArchivedPair>::serialize_from_iter::<
+                    _,
+                    Pair,
+                    _,
+                    _,
+                >(
+                    self.items.iter(),
+                    hashes.into_iter(),
+                    self.load_factor,
+                    serializer,
+                )
+            }
+        }
+
+        let check_table = |n: usize,
+                           load_factor: (usize, usize),
+                           forced_hash: Option<u64>| {
+            let items: Vec<(u64, u64)> = (0..n as u64)
+                .map(|i| {
+                    (i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55aa_1234)
+                })
+                .collect();
+            let tbl = CustomTable {
+                items: items.clone(),
+                load_factor,
+                forced_hash,
+            };
+            to_archived(&tbl, |archived| {
+                assert_eq!(archived.len(), n);
+                for &(k, v) in &items {
+                    let h = forced_hash
+                        .unwrap_or_else(|| hash_value::<u64, FxHasher64>(&k));
+                    let got = archived
+                        .get_with(h, |e| e.0.to_native() == k)
+                        .map(|e| e.1.to_native());
+                    assert_eq!(got, Some(v));
+                }
+                let miss_k =
+                    (n as u64 + 10_000).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let miss_h = forced_hash
+                    .unwrap_or_else(|| hash_value::<u64, FxHasher64>(&miss_k));
+                assert!(archived
+                    .get_with(miss_h, |e| e.0.to_native() == miss_k)
+                    .is_none());
+            });
+        };
+
+        // Default load factor across all small/boundary capacities (0..=40).
+        for n in 0..=40 {
+            check_table(n, (7, 8), None);
+        }
+        // Dense load factor (1, 1) -> cap = len + 1, heavy wrap-around.
+        for n in 1..=32 {
+            check_table(n, (1, 1), None);
+        }
+        // All keys share the same hash, forcing multi-group probing & wraps.
+        for n in [1, 15, 16, 17, 23, 24, 32, 33] {
+            check_table(n, (7, 8), Some(0xdead_beef_cafe_babd));
         }
     }
 }
