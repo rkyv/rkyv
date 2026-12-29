@@ -95,6 +95,7 @@ impl<K, V, H> ArchivedHashMap<K, V, H> {
 impl<K, V, H: Hasher + Default> ArchivedHashMap<K, V, H> {
     /// Returns the key-value pair corresponding to the supplied key using the
     /// given comparison function.
+    #[inline]
     pub fn get_key_value_with<Q, C>(&self, key: &Q, cmp: C) -> Option<(&K, &V)>
     where
         Q: Hash + Eq + ?Sized,
@@ -107,6 +108,7 @@ impl<K, V, H: Hasher + Default> ArchivedHashMap<K, V, H> {
     }
 
     /// Returns the key-value pair corresponding to the supplied key.
+    #[inline]
     pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
     where
         K: Borrow<Q>,
@@ -117,6 +119,7 @@ impl<K, V, H: Hasher + Default> ArchivedHashMap<K, V, H> {
 
     /// Returns a reference to the value corresponding to the supplied key using
     /// the given comparison function.
+    #[inline]
     pub fn get_with<Q, C>(&self, key: &Q, cmp: C) -> Option<&V>
     where
         Q: Hash + Eq + ?Sized,
@@ -126,6 +129,7 @@ impl<K, V, H: Hasher + Default> ArchivedHashMap<K, V, H> {
     }
 
     /// Returns a reference to the value corresponding to the supplied key.
+    #[inline]
     pub fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -194,6 +198,7 @@ impl<K, V, H: Hasher + Default> ArchivedHashMap<K, V, H> {
     }
 
     /// Returns whether the hash map contains the given key.
+    #[inline]
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
